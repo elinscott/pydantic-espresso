@@ -150,6 +150,9 @@ def convert_xml_tree_to_model(root: Element, version: str = "develop") -> str:
         except ImportError as e:
             warnings.warn(f"Failed to load prebuilt card: {e}", stacklevel=2)
 
+    required_when_specs = _collect_conditional_requirements(root)
+    ref_default_specs = _collect_ref_defaults(root)
+
     return _generate_model_string(
         root.attrib["program"],
         fields,
@@ -157,6 +160,8 @@ def convert_xml_tree_to_model(root: Element, version: str = "develop") -> str:
         imports,
         version=version,
         needs_quantity=needs_quantity,
+        required_when_specs=required_when_specs,
+        ref_default_specs=ref_default_specs,
     )
 
 
@@ -252,11 +257,13 @@ def _mandatory_namelists(root: Element) -> set[str]:
 def _namelist_has_required_var(namelist: Element) -> bool:
     """Return True if any ``<var>`` / ``<dimension>`` in ``namelist`` is REQUIRED.
 
-    Only counts elements that have no ``<default>``; one that is REQUIRED but
-    also supplies a literal default is effectively optional from pydantic's
-    point of view. The "REQUIRED" status comes either from an explicit
-    ``<status>REQUIRED</status>`` child or from the element living inside a
-    ``<choose>`` branch without a ``<default>`` (see ``_var_is_required``).
+    Only counts elements that have no ``<default>``, or whose ``<default>`` is
+    a bare v2 ``derived="1"`` marker (see ``_default_is_bare_derived``); one
+    that is REQUIRED but also supplies a literal default is effectively
+    optional from pydantic's point of view. The "REQUIRED" status comes
+    either from an explicit ``<status>REQUIRED</status>`` child, from the
+    element living inside a ``<choose>`` branch without a ``<default>``, or
+    from the bare derived marker (see ``_var_is_required``).
     """
     branch_member_ids: set[int] = set()
     for choose in namelist.findall(".//choose"):
@@ -266,7 +273,8 @@ def _namelist_has_required_var(namelist: Element) -> bool:
                     branch_member_ids.add(id(el))
 
     for element in (*namelist.findall(".//var"), *namelist.findall(".//dimension")):
-        if element.find("default") is not None:
+        default = element.find("default")
+        if default is not None and not _default_is_bare_derived(default):
             continue
         in_branch = id(element) in branch_member_ids
         if _var_is_required(element, in_choose_branch=in_branch):
@@ -1370,6 +1378,7 @@ def _parse_var(var: Element, in_choose_branch: bool = False) -> tuple[str | None
     description = _get_var_description(name, description_element, options)
     if description in ["OBSOLETE - NO LONGER IMPLEMENTED"]:
         return None, [], False
+    description = _augment_description(description, var)
 
     name, type_str, default_str, extra_payload, validator = _resolve_var_type_and_default(
         name, var, python_type, options, default, in_choose_branch=in_choose_branch
@@ -1442,6 +1451,7 @@ def _parse_dimension(dim: Element, in_choose_branch: bool = False) -> tuple[str 
     start = dim.attrib["start"]
     end = dim.attrib["end"]
     description = _get_var_description(name, dim.find("info"), None)
+    description = _augment_description(description, dim)
     length: int | None
     try:
         tuple_length = int(end) - int(start) + 1
@@ -1511,6 +1521,47 @@ def _get_var_description(
     return description
 
 
+def _augment_description(description: str, element: Element) -> str:
+    """Append computed/expr/obsolescence notes to a var/dimension's description.
+
+    Never fabricates a value: a ``kind="computed"``/``kind="expr"`` default
+    stays None-defaulted (see ``_get_default``) — this only documents, in
+    prose, where QE actually gets the value from.
+    """
+    notes: list[str] = []
+    default = element.find("default")
+    if default is not None:
+        note = _default_kind_note(default)
+        if note is not None:
+            notes.append(note)
+    obsolescent = element.find("obsolescent")
+    if obsolescent is not None:
+        notes.append("Deprecated: " + _normalize_prose(_element_text(obsolescent)) + ".")
+    # A single newline, not a blank-line-separated paragraph: _format_description
+    # pads every logical line (blank ones included) to the docstring's content
+    # column, so an empty logical line would render as a whitespace-only line.
+    for note in notes:
+        description = f"{description}\n{note}" if description else note
+    return description
+
+
+def _default_kind_note(default: Element) -> str | None:
+    """Return a human sentence describing a computed/expr default's source, or None."""
+    kind = default.attrib.get("kind")
+    if kind == "computed":
+        text = _element_text(default).strip().lower()
+        if "pseudopotential" in text:
+            return "Taken from the pseudopotential."
+        if "environment" in text:
+            return "Taken from the environment."
+        if "xml" in text:
+            return "Taken from the XML restart file."
+        return "Computed internally by QE."
+    if kind == "expr":
+        return f"Computed as `{_element_text(default).strip()}`."
+    return None
+
+
 def _collect_prose(name: str, description_element: Element | None, options: Element | None) -> str:
     """Concatenate the ``<info>`` text plus any ``<options><info>`` text."""
     prose = _element_text(description_element)
@@ -1572,14 +1623,31 @@ def _var_is_required(var: Element, in_choose_branch: bool = False) -> bool:
       a ``<when>``/``<elsewhen>``/``<otherwise>`` branch the upstream convention
       (see PP's "drop misleading defaults from REQUIRED entries" commit) is
       that the absence of a ``<default>`` element is the structural signal that
-      the value must be supplied by the user for that branch.
+      the value must be supplied by the user for that branch, or
+    * its ``<default>`` is a bare v2 ``derived="1"`` marker (see
+      ``_default_is_bare_derived``) — helpdoc's synthesized "this entry has no
+      default and must be supplied" signal.
     """
     status = var.find("status")
     if status is not None and (status.text or "").strip().upper() == "REQUIRED":
         return True
     if in_choose_branch and var.find("default") is None:
         return True
-    return False
+    return _default_is_bare_derived(var.find("default"))
+
+
+def _default_is_bare_derived(default: Element | None) -> bool:
+    """Return True for a v2 ``<default derived="1">`` with no ``kind=`` attribute.
+
+    Helpdoc synthesizes this shape when an entry has no literal default and
+    must always be supplied by the caller; its text is a human sentinel
+    (``(required)``), not a value to parse (see ``_get_default``).
+    """
+    return (
+        default is not None
+        and default.attrib.get("kind") is None
+        and default.attrib.get("derived") == "1"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1702,19 +1770,22 @@ def _get_default(
 
     kind = default.attrib.get("kind")
     if kind is None:
+        if _default_is_bare_derived(default):
+            # Helpdoc's synthesized "no default, must be supplied" marker; its
+            # text (``(required)``) is a human sentinel, not a literal to
+            # parse. Requiredness is picked up separately by _var_is_required.
+            return "None", None
         # Literal default: read just the element's own text (children, if any, are
         # whitespace or stray markup we don't care about).
         text = (default.text or "").strip()
         return _literal_default(text, python_type), None
 
     if kind == "conditional":
-        cases = []
-        for case in default.findall("case"):
-            value_text = _element_text(case).strip()
-            when = case.attrib.get("test")
-            if when is not None:
-                when = _strip_ref_prefix(when)
-            cases.append({"when": when, "value": value_text})
+        cases = _literal_cases(default)
+        if not cases:
+            # Every case in this <default> was derived-required (or there were
+            # none); no literal branch survives to stash.
+            return "None", None
         return "None", {"conditional_default": cases}
 
     if kind == "ref":
@@ -1732,10 +1803,303 @@ def _get_default(
     raise InvalidXMLStructureError(f"Unknown <default kind={kind!r}> for `{name}`.")
 
 
+def _literal_cases(default: Element) -> list[dict[str, str | None]]:
+    """Build the ``conditional_default`` case list for a ``kind="conditional"`` default.
+
+    Skips derived cases (see ``_get_default``): those carry no literal value,
+    only a requiredness signal handled by ``_collect_conditional_requirements``.
+    A ``<ref>`` child in a case's value is kept as a structured reference
+    (``value_ref``) rather than being flattened into prose text.
+    """
+    cases: list[dict[str, str | None]] = []
+    for case in default.findall("case"):
+        if case.attrib.get("derived") == "1":
+            continue
+        when = case.attrib.get("test")
+        if when is not None:
+            when = _strip_ref_prefix(when)
+        ref_child = case.find("ref")
+        if ref_child is not None:
+            cases.append({"when": when, "value_ref": (ref_child.text or "").strip()})
+        else:
+            cases.append({"when": when, "value": _element_text(case).strip()})
+    return cases
+
+
 def _strip_ref_prefix(test: str) -> str:
     """Strip ``@ref`` tokens from a TCL-style conditional test expression."""
     # ``@ref calculation=='scf'`` -> ``calculation=='scf'``
     return " ".join(word for word in test.split() if word != "@ref")
+
+
+# ---------------------------------------------------------------------------
+# Conditional requiredness (v2 derived <case> markers)
+# ---------------------------------------------------------------------------
+
+# One entry per field that must be set exactly when ``condition`` holds.
+# ``namelist_field`` and ``field_name`` are lowercase attribute names on the
+# root model; ``condition`` is a rendered python boolean expression over
+# ``self``; ``human_test`` is the (already @ref-stripped) v2 test text, used
+# in the generated docstring/error message.
+_RequiredWhenSpec = tuple[str, str, str, str]
+
+
+def _build_var_home_map(root: Element) -> dict[str, list[str]]:
+    """Map each var/dimension name to the namelist(s) that declare it.
+
+    Used to resolve ``@ref name`` inside a v2 conditional test to the
+    namelist that owns ``name``, so a root-level validator can address it as
+    ``self.<namelist>.<name>``.
+    """
+    homes: dict[str, list[str]] = {}
+    for namelist in root.findall("namelist"):
+        name = namelist.attrib["name"]
+        for element in (*namelist.findall(".//var"), *namelist.findall(".//dimension")):
+            var_name = element.attrib.get("name")
+            if var_name:
+                homes.setdefault(var_name, []).append(name)
+    return homes
+
+
+def _resolve_ref_namelist(name: str, own_namelist: str, homes: dict[str, list[str]]) -> str:
+    """Return the namelist that ``@ref name`` refers to.
+
+    Prefers ``own_namelist`` (the namelist of the field doing the referencing)
+    when it declares ``name``; otherwise falls back to the unique other
+    namelist that does. Raises if ``name`` is declared nowhere, or in more
+    than one other namelist (an ambiguous reference we refuse to guess at).
+    """
+    declaring = homes.get(name, [])
+    if own_namelist in declaring:
+        return own_namelist
+    others = sorted(set(declaring) - {own_namelist})
+    if len(others) == 1:
+        return others[0]
+    if not others:
+        raise InvalidXMLStructureError(f"Cannot resolve `@ref {name}`: no namelist declares it.")
+    raise InvalidXMLStructureError(
+        f"Cannot resolve `@ref {name}`: declared in multiple namelists {others!r}."
+    )
+
+
+def _resolve_ref(name: str, own_namelist: str, homes: dict[str, list[str]]) -> str:
+    """Resolve ``@ref name`` to a ``self.<namelist_field>.<name>`` attribute path."""
+    namelist = _resolve_ref_namelist(name, own_namelist, homes)
+    return f"self.{namelist.lower()}.{name}"
+
+
+_CLAUSE_RE = re.compile(
+    r"^\s*@ref\s+(?P<name>[A-Za-z_]\w*)\s*"
+    r"(?P<op>==|/=|!=|<=|>=|<|>|=)\s*(?P<value>.+?)\s*$"
+)
+_CONNECTIVE_RE = re.compile(r"\.(and|or)\.", re.IGNORECASE)
+
+
+def _translate_value(value: str) -> tuple[str, bool]:
+    """Render a v2 test's RHS literal as python; return ``(rendered, is_bool)``."""
+    text = value.strip()
+    lowered = text.lower()
+    if lowered == ".true.":
+        return "True", True
+    if lowered == ".false.":
+        return "False", True
+    if text.startswith("'") and text.endswith("'") and len(text) >= 2:
+        return '"' + text[1:-1] + '"', False
+    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+        return text, False
+    try:
+        int(text)
+        return text, False
+    except ValueError:
+        pass
+    try:
+        float(text)
+        return text, False
+    except ValueError as exc:
+        raise InvalidXMLStructureError(
+            f"Cannot translate case-test value {value!r}: not a boolean, quoted string, or number."
+        ) from exc
+
+
+def _render_comparison(lhs: str, op: str, value: str, value_is_bool: bool) -> str:
+    """Render one ``lhs op value`` comparison, using ``is``/``is not`` for booleans."""
+    normalized_op = {"=": "==", "/=": "!="}.get(op, op)
+    if value_is_bool and normalized_op in ("==", "!="):
+        connector = "is" if normalized_op == "==" else "is not"
+        return f"{lhs} {connector} {value}"
+    return f"{lhs} {normalized_op} {value}"
+
+
+def _translate_clause(clause: str, own_namelist: str, homes: dict[str, list[str]]) -> str:
+    """Translate one atomic ``@ref name op value`` clause into a python expression."""
+    match = _CLAUSE_RE.match(clause)
+    if match is None:
+        raise InvalidXMLStructureError(
+            f"Cannot translate case-test clause {clause!r}: expected `@ref name op value`."
+        )
+    lhs = _resolve_ref(match.group("name"), own_namelist, homes)
+    value, value_is_bool = _translate_value(match.group("value"))
+    return _render_comparison(lhs, match.group("op"), value, value_is_bool)
+
+
+def _translate_test(test: str, own_namelist: str, homes: dict[str, list[str]]) -> str:
+    """Translate a v2 ``<case test="...">`` expression into a python boolean expression.
+
+    Supports ``@ref name op value`` clauses (``op`` one of ``== = /= != < <= >
+    >=``) joined by ``.and.``/``.or.``. A test mixing both connectives is
+    refused rather than guessed at: the v2 grammar carries no grouping
+    parentheses to disambiguate precedence.
+    """
+    parts = _CONNECTIVE_RE.split(test)
+    clauses = parts[0::2]
+    connectives = {c.lower() for c in parts[1::2]}
+    rendered = [_translate_clause(c, own_namelist, homes) for c in clauses]
+    if len(rendered) == 1:
+        return rendered[0]
+    if len(connectives) > 1:
+        raise InvalidXMLStructureError(
+            f"Cannot translate case-test {test!r}: mixes `.and.` and `.or.` "
+            "with no grouping to disambiguate precedence."
+        )
+    joiner = " and " if connectives == {"and"} else " or "
+    return joiner.join(f"({r})" for r in rendered)
+
+
+def _join_or(exprs: list[str]) -> str:
+    """Join expressions with ``or``, parenthesizing each only when there's more than one."""
+    return exprs[0] if len(exprs) == 1 else " or ".join(f"({e})" for e in exprs)
+
+
+def _derived_case_condition(
+    case: Element,
+    cases: list[Element],
+    field_name: str,
+    namelist_name: str,
+    homes: dict[str, list[str]],
+) -> tuple[str, str]:
+    """Return ``(condition, human_text)`` for one derived ``<case>``.
+
+    A derived case with its own ``test`` is required exactly when that test
+    holds. One with no ``test`` (v2's synthesized "otherwise" branch) is
+    required exactly when none of its siblings' tests hold.
+    """
+    test = case.attrib.get("test")
+    if test is not None:
+        return _translate_test(test, namelist_name, homes), _strip_ref_prefix(test)
+
+    sibling_tests = [c.attrib["test"] for c in cases if c is not case and "test" in c.attrib]
+    if not sibling_tests:
+        raise InvalidXMLStructureError(
+            f"`{field_name}` has a derived fallback <case> with no sibling test to negate."
+        )
+    sibling_exprs = [_translate_test(t, namelist_name, homes) for t in sibling_tests]
+    condition = f"not ({_join_or(sibling_exprs)})"
+    human = "none of (" + " or ".join(_strip_ref_prefix(t) for t in sibling_tests) + ") hold"
+    return condition, human
+
+
+def _collect_conditional_requirements(root: Element) -> list[_RequiredWhenSpec]:
+    """Find every var/dimension whose conditional default carries a derived case.
+
+    Returns one spec per such field, ready to render as a root-level
+    ``@model_validator`` (see ``_derived_case_condition`` for how each
+    derived case's requiredness condition is built).
+    """
+    homes = _build_var_home_map(root)
+    specs: list[_RequiredWhenSpec] = []
+    for namelist in root.findall("namelist"):
+        namelist_name = namelist.attrib["name"]
+        namelist_field = namelist_name.lower()
+        for element in (*namelist.findall(".//var"), *namelist.findall(".//dimension")):
+            default = element.find("default")
+            if default is None or default.attrib.get("kind") != "conditional":
+                continue
+            cases = default.findall("case")
+            derived_cases = [c for c in cases if c.attrib.get("derived") == "1"]
+            if not derived_cases:
+                continue
+            field_name = element.attrib["name"]
+            resolved = [
+                _derived_case_condition(case, cases, field_name, namelist_name, homes)
+                for case in derived_cases
+            ]
+            condition = _join_or([c for c, _ in resolved])
+            human_test = " or ".join(h for _, h in resolved)
+            specs.append((namelist_field, field_name, condition, human_test))
+    return specs
+
+
+def _render_required_when_validator(spec: _RequiredWhenSpec, class_name: str) -> list[str]:
+    """Render one root-level ``@model_validator(mode="after")`` enforcing a spec."""
+    namelist_field, field_name, condition, human_test = spec
+    method_name = f"check_{field_name}_required"
+    message = f"{field_name} is required when {human_test}."
+    return [
+        "",
+        INDENT + '@model_validator(mode="after")',
+        INDENT + f'def {method_name}(self) -> "{class_name}":',
+        INDENT + INDENT + '"""' + f"Require `{field_name}` to be set when {human_test}." + '"""',
+        INDENT + INDENT + f"if ({condition}) and self.{namelist_field}.{field_name} is None:",
+        INDENT + INDENT + INDENT + f'raise ValueError("{message}")',
+        INDENT + INDENT + "return self",
+    ]
+
+
+# One entry per field whose ``kind="ref"`` default should be filled, post
+# construction, from another field's value: (namelist_field, field_name,
+# ref_namelist_field, ref_name).
+_RefDefaultSpec = tuple[str, str, str, str]
+
+
+def _collect_ref_defaults(root: Element) -> list[_RefDefaultSpec]:
+    """Find every var/dimension whose default is ``kind="ref"`` with a resolvable target.
+
+    A ``<default kind="ref">`` with an empty ``<ref>`` (seen in the wild, e.g.
+    ld1.x's ``lsdts``) has nothing to resolve and is skipped — it stays a
+    stashed ``default_ref: ""`` with no fill behaviour. Likewise, a ``<ref>``
+    naming something outside any namelist (e.g. bands.x's ``npk``, a
+    hand-coded card field the XML never declares as a ``<var>``) cannot be
+    resolved either; it is skipped rather than treated as a build failure —
+    the field simply keeps today's behaviour (stashed, unfilled).
+    """
+    homes = _build_var_home_map(root)
+    specs: list[_RefDefaultSpec] = []
+    for namelist in root.findall("namelist"):
+        namelist_name = namelist.attrib["name"]
+        for element in (*namelist.findall(".//var"), *namelist.findall(".//dimension")):
+            default = element.find("default")
+            if default is None or default.attrib.get("kind") != "ref":
+                continue
+            ref_element = default.find("ref")
+            ref_name = (ref_element.text or "").strip() if ref_element is not None else ""
+            if not ref_name:
+                continue
+            try:
+                ref_namelist = _resolve_ref_namelist(ref_name, namelist_name, homes)
+            except InvalidXMLStructureError:
+                continue
+            specs.append(
+                (namelist_name.lower(), element.attrib["name"], ref_namelist.lower(), ref_name)
+            )
+    return specs
+
+
+def _render_ref_fill_validator(spec: _RefDefaultSpec, class_name: str) -> list[str]:
+    """Render one root-level ``@model_validator`` filling a field from its ``kind="ref"`` target."""
+    namelist_field, field_name, ref_namelist_field, ref_name = spec
+    method_name = f"fill_{field_name}_default"
+    return [
+        "",
+        INDENT + '@model_validator(mode="after")',
+        INDENT + f'def {method_name}(self) -> "{class_name}":',
+        INDENT + INDENT + '"""' + f"Fill `{field_name}` from `{ref_name}` when unset." + '"""',
+        INDENT + INDENT + f"if self.{namelist_field}.{field_name} is None:",
+        INDENT
+        + INDENT
+        + INDENT
+        + f"self.{namelist_field}.{field_name} = self.{ref_namelist_field}.{ref_name}",
+        INDENT + INDENT + "return self",
+    ]
 
 
 def _format_json_schema_extra(
@@ -2020,7 +2384,14 @@ def _build_quantity(element: Element) -> str | None:
 # Mapping of (module, [symbols]) to the substring marker that triggers including
 # each symbol. ``None`` means the symbol is always included when the module is.
 _CONDITIONAL_IMPORTS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
-    ("pydantic", (("Field", "Field("), ("field_validator", "field_validator("))),
+    (
+        "pydantic",
+        (
+            ("Field", "Field("),
+            ("field_validator", "field_validator("),
+            ("model_validator", "model_validator("),
+        ),
+    ),
     ("typing", (("Annotated", "Annotated["), ("Literal", "Literal["))),
     (
         "pydantic_espresso.utils",
@@ -2081,18 +2452,27 @@ def _generate_model_string(
     imports: set[str],
     version: str,
     needs_quantity: bool = False,
+    required_when_specs: list[_RequiredWhenSpec] | None = None,
+    ref_default_specs: list[_RefDefaultSpec] | None = None,
 ) -> str:
     """Render the whole file: docstring, imports, namelist subclasses, input model."""
     executable_str = executable.upper().replace(".X", "")
     for char in " -_":
         executable_str = executable_str.replace(char, "")
+    class_name = f"{executable_str}Input"
 
     input_header = [
-        f"class {executable_str}Input(EspressoInput):",
+        f"class {class_name}(EspressoInput):",
         INDENT + f'"""Pydantic model for the input of `{executable}`."""',
         "",
         "",
     ]
+
+    fields = list(fields)
+    for spec in ref_default_specs or []:
+        fields.append("\n".join(_render_ref_fill_validator(spec, class_name)))
+    for spec in required_when_specs or []:
+        fields.append("\n".join(_render_required_when_validator(spec, class_name)))
 
     body = ("\n".join(subclasses + input_header) + "\n".join(fields) + "\n").strip("\n") + "\n"
 
