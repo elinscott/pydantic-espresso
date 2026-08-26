@@ -151,7 +151,6 @@ def convert_xml_tree_to_model(root: Element, version: str = "develop") -> str:
             warnings.warn(f"Failed to load prebuilt card: {e}", stacklevel=2)
 
     required_when_specs = _collect_conditional_requirements(root)
-    ref_default_specs = _collect_ref_defaults(root)
 
     return _generate_model_string(
         root.attrib["program"],
@@ -161,7 +160,6 @@ def convert_xml_tree_to_model(root: Element, version: str = "develop") -> str:
         version=version,
         needs_quantity=needs_quantity,
         required_when_specs=required_when_specs,
-        ref_default_specs=ref_default_specs,
     )
 
 
@@ -175,6 +173,8 @@ def _process_namelist(namelist: Element, is_mandatory: bool) -> tuple[str, list[
     structure block); see ``_mandatory_namelists``.
     """
     _propagate_group_attributes(namelist)
+    _propagate_branch_labels(namelist)
+    _warn_unmapped_entries(namelist)
 
     # Detect a discriminated ``<choose>`` child: a single ``<choose>`` whose
     # branches are mutually-exclusive alternatives keyed on the value of one
@@ -262,15 +262,22 @@ def _namelist_has_required_var(namelist: Element) -> bool:
     that is REQUIRED but also supplies a literal default is effectively
     optional from pydantic's point of view. The "REQUIRED" status comes
     either from an explicit ``<status>REQUIRED</status>`` child, from the
-    element living inside a ``<choose>`` branch without a ``<default>``, or
-    from the bare derived marker (see ``_var_is_required``).
+    element living inside a tested ``<choose>`` branch without a ``<default>``,
+    or from the bare derived marker (see ``_var_is_required``). A ``-label``
+    branch names a syntax variant rather than a condition, so its entries
+    never count.
     """
     branch_member_ids: set[int] = set()
     for choose in namelist.findall(".//choose"):
         for branch in choose:
-            if branch.tag in ("when", "elsewhen", "otherwise"):
-                for el in branch.iter():
-                    branch_member_ids.add(id(el))
+            if branch.tag not in ("when", "elsewhen", "otherwise"):
+                continue
+            if branch.attrib.get("label"):
+                # A ``-label`` branch heads one spelling of the input; its
+                # entries are alternatives the caller may leave out.
+                continue
+            for el in branch.iter():
+                branch_member_ids.add(id(el))
 
     for element in (*namelist.findall(".//var"), *namelist.findall(".//dimension")):
         default = element.find("default")
@@ -341,9 +348,10 @@ def _find_discriminated_choose(namelist: Element) -> Element | None:
     """Return the namelist's discriminated ``<choose>`` child, if any.
 
     A ``<choose>`` is "discriminated" when it contains an ``<elsewhen>`` or an
-    ``<otherwise>`` (i.e. there is more than one mutually-exclusive branch).
-    We require there to be *exactly one* ``<choose>`` direct child of the
-    namelist — multi-``<choose>`` namelists (e.g. PPACF) are not modelled as
+    ``<otherwise>`` (i.e. there is more than one mutually-exclusive branch)
+    and every branch carries a ``test`` rather than a ``label``. We require
+    there to be *exactly one* ``<choose>`` direct child of the namelist —
+    multi-``<choose>`` namelists (e.g. PPACF) are not modelled as
     discriminated unions in this pass.
     """
     chooses = namelist.findall("choose")
@@ -352,6 +360,11 @@ def _find_discriminated_choose(namelist: Element) -> Element | None:
     choose = chooses[0]
     has_alternatives = choose.find("elsewhen") is not None or choose.find("otherwise") is not None
     if not has_alternatives:
+        return None
+    if any(branch.attrib.get("label") for branch in choose):
+        # A ``-label`` branch heads one spelling of the input rather than
+        # testing a value, so its arms are alternatives the caller may leave
+        # out, not the values of a discriminator.
         return None
     return choose
 
@@ -710,10 +723,11 @@ def _distribute_list_default(default_elem: Element, n_children: int) -> list[Ele
     - A non-bracketed scalar (``0.0``) is broadcast to every child — i.e.
       ``[default for _ in range(n_children)]``.
 
-    Returns ``None`` only for structured defaults (those carrying a ``kind=``
-    attribute), which are copied verbatim by the caller.
+    Returns ``None`` for structured defaults (those carrying a ``kind=``
+    attribute) and for a bare ``derived="1"`` marker, which are copied
+    verbatim by the caller so that the marker's attributes survive.
     """
-    if default_elem.attrib.get("kind") is not None:
+    if default_elem.attrib.get("kind") is not None or _default_is_bare_derived(default_elem):
         return None
     text = (default_elem.text or "").strip()
     if text.startswith("[") and text.endswith("]"):
@@ -752,6 +766,42 @@ def _copy_shared_children(
             child.append(distributed_defaults.pop(0))
         else:
             child.append(shared)
+
+
+# Entry tags a namelist can hold that this module has no field shape for.
+# ``<multidimension>`` indexes an input variable over more than one axis
+# (``Hubbard_occ(ityp,i)``), which neither a scalar field nor a ``list[T]``
+# expresses.
+_UNMAPPED_ENTRY_TAGS = ("multidimension", "multidimensiongroup")
+
+
+def _warn_unmapped_entries(namelist: Element) -> None:
+    """Warn for each entry in ``namelist`` this module drops rather than models."""
+    for tag in _UNMAPPED_ENTRY_TAGS:
+        for element in namelist.findall(f".//{tag}"):
+            warnings.warn(
+                f"<{tag} name={element.attrib.get('name')!r}> in namelist "
+                f"{namelist.attrib['name']!r} has no field shape and is left out of the model.",
+                stacklevel=2,
+            )
+
+
+def _propagate_branch_labels(namelist: Element) -> None:
+    """Stamp each ``-label`` branch's heading onto the entries inside it.
+
+    A ``<when>``/``<elsewhen>``/``<if>`` carrying ``label`` instead of ``test``
+    names one spelling of the input among several; every entry inside one is
+    an alternative the caller may leave out, and the label itself is prose for
+    the reader, never a condition to evaluate.
+    """
+    for branch in namelist.iter():
+        if branch.tag not in ("when", "elsewhen", "if"):
+            continue
+        label = branch.attrib.get("label")
+        if not label:
+            continue
+        for element in (*branch.iter("var"), *branch.iter("dimension")):
+            element.attrib.setdefault("syntax_label", label)
 
 
 def _propagate_group_attributes(namelist: Element) -> None:
@@ -1534,9 +1584,12 @@ def _augment_description(description: str, element: Element) -> str:
         note = _default_kind_note(default)
         if note is not None:
             notes.append(note)
+    syntax_label = element.attrib.get("syntax_label")
+    if syntax_label:
+        notes.append(f'Only used in the "{syntax_label}" form of this input.')
     obsolescent = element.find("obsolescent")
     if obsolescent is not None:
-        notes.append("Deprecated: " + _normalize_prose(_element_text(obsolescent)) + ".")
+        notes.append("Deprecated: " + _terminated(_collapse_prose(_element_text(obsolescent))))
     # A single newline, not a blank-line-separated paragraph: _format_description
     # pads every logical line (blank ones included) to the docstring's content
     # column, so an empty logical line would render as a whitespace-only line.
@@ -1545,20 +1598,49 @@ def _augment_description(description: str, element: Element) -> str:
     return description
 
 
+# The closed vocabulary of ``<default kind="computed">`` sentinel tokens and
+# the spelling each is rendered as in QE's own manual. Keep in sync with
+# ``vocab(computed)`` in dev-tools/helpdoc.d/vocabularies.tcl and with
+# ``computedSentinel_`` in dev-tools/helpdoc.d/txt.tcl.
+_COMPUTED_SENTINELS = {
+    "from_pseudopotential": "(from pseudopotential)",
+    "from_xml": "(from XML)",
+    "from_environment": "(from environment)",
+    "internal": "(internal)",
+}
+
+
+def _computed_sentinel(text: str) -> str | None:
+    """Return the manual's spelling of a computed-default sentinel token, or None."""
+    return _COMPUTED_SENTINELS.get(text.strip())
+
+
+def _ref_default_target(default: Element) -> str:
+    """Return the entry a ``<default kind="ref">`` names.
+
+    The target is written as the element's own text (``default -kind ref {
+    outdir }``); a ``<ref>`` child is accepted as well, as ``<case>`` values
+    spell the same thing that way.
+    """
+    ref_element = default.find("ref")
+    if ref_element is not None and (ref_element.text or "").strip():
+        return (ref_element.text or "").strip()
+    return (default.text or "").strip()
+
+
 def _default_kind_note(default: Element) -> str | None:
-    """Return a human sentence describing a computed/expr default's source, or None."""
+    """Return a sentence saying where a non-literal default's value comes from, or None."""
     kind = default.attrib.get("kind")
     if kind == "computed":
-        text = _element_text(default).strip().lower()
-        if "pseudopotential" in text:
-            return "Taken from the pseudopotential."
-        if "environment" in text:
-            return "Taken from the environment."
-        if "xml" in text:
-            return "Taken from the XML restart file."
-        return "Computed internally by QE."
+        sentinel = _computed_sentinel(_element_text(default))
+        if sentinel is None:
+            return "Default: computed by QE."
+        return f"Default: {sentinel}."
     if kind == "expr":
-        return f"Computed as `{_element_text(default).strip()}`."
+        return f"Default: `{_element_text(default).strip()}`."
+    if kind == "ref":
+        target = _ref_default_target(default)
+        return f"Default: see `{target}`." if target else None
     return None
 
 
@@ -1593,6 +1675,17 @@ def _collect_opt_items(options: Element | None) -> list[str]:
             opt_text_normalized += "."
         opt_items.append(f"- '{val}': {opt_text_normalized}")
     return opt_items
+
+
+def _collapse_prose(text: str) -> str:
+    """Collapse whitespace and strip backslash sigils, keeping the text's own quotes."""
+    collapsed = " ".join(line.strip() for line in text.strip().replace('"', "'").split("\n"))
+    return re.sub(r"\\([A-Za-z])", r"\1", collapsed)
+
+
+def _terminated(text: str) -> str:
+    """Return ``text`` with a full stop appended unless it already ends a sentence."""
+    return text if text.endswith((".", "!", "?")) else text + "."
 
 
 def _normalize_prose(text: str) -> str:
@@ -1789,9 +1882,7 @@ def _get_default(
         return "None", {"conditional_default": cases}
 
     if kind == "ref":
-        ref_element = default.find("ref")
-        ref_name = (ref_element.text or "").strip() if ref_element is not None else ""
-        return "None", {"default_ref": ref_name}
+        return "None", {"default_ref": _ref_default_target(default)}
 
     if kind == "computed":
         return "None", {"computed_default": True}
@@ -1817,19 +1908,21 @@ def _literal_cases(default: Element) -> list[dict[str, str | None]]:
             continue
         when = case.attrib.get("test")
         if when is not None:
-            when = _strip_ref_prefix(when)
+            when = _human_test(when)
+        label = case.attrib.get("label")
+        if label is not None:
+            when = label
         ref_child = case.find("ref")
         if ref_child is not None:
             cases.append({"when": when, "value_ref": (ref_child.text or "").strip()})
+            continue
+        value = _element_text(case).strip()
+        sentinel = _computed_sentinel(value)
+        if sentinel is not None:
+            cases.append({"when": when, "sentinel": sentinel})
         else:
-            cases.append({"when": when, "value": _element_text(case).strip()})
+            cases.append({"when": when, "value": value})
     return cases
-
-
-def _strip_ref_prefix(test: str) -> str:
-    """Strip ``@ref`` tokens from a TCL-style conditional test expression."""
-    # ``@ref calculation=='scf'`` -> ``calculation=='scf'``
-    return " ".join(word for word in test.split() if word != "@ref")
 
 
 # ---------------------------------------------------------------------------
@@ -1888,86 +1981,279 @@ def _resolve_ref(name: str, own_namelist: str, homes: dict[str, list[str]]) -> s
     return f"self.{namelist.lower()}.{name}"
 
 
-_CLAUSE_RE = re.compile(
-    r"^\s*@ref\s+(?P<name>[A-Za-z_]\w*)\s*"
-    r"(?P<op>==|/=|!=|<=|>=|<|>|=)\s*(?P<value>.+?)\s*$"
+# Token patterns for a v2 ``-test`` expression, in the order the format's own
+# tokenizer tries them (``tokenizeTest_`` in dev-tools/helpdoc.d/validate.tcl).
+# ``name`` comes last so a dotted connective is never read as a bare name.
+_TEST_TOKEN_RE = re.compile(
+    r"""
+      (?P<space>\s+)
+    | (?P<dotted>\.(?:and|or|not|true|false)\.)
+    | (?P<and>&&)
+    | (?P<or>\|\|)
+    | (?P<lparen>\()
+    | (?P<rparen>\))
+    | (?P<cmp>==|/=|!=|<=|>=|<|>|=)
+    | (?P<ref>@ref\b)
+    | (?P<string>\'[^\']*\'|"[^"]*")
+    | (?P<number>[+-]?[0-9]+(?:\.[0-9]*)?(?:[eEdD][+-]?[0-9]+)?)
+    | (?P<name>[A-Za-z_]\w*(?:%[A-Za-z_]\w*)*(?:\([^()]*\))?)
+    """,
+    re.VERBOSE | re.IGNORECASE,
 )
-_CONNECTIVE_RE = re.compile(r"\.(and|or)\.", re.IGNORECASE)
+
+# One token as ``(kind, text)``; ``kind`` is one of and, or, not, value, cmp,
+# ref, name, lparen, rparen.
+_TestToken = tuple[str, str]
+
+_ORDERING_OPS = ("<", "<=", ">", ">=")
 
 
-def _translate_value(value: str) -> tuple[str, bool]:
-    """Render a v2 test's RHS literal as python; return ``(rendered, is_bool)``."""
+def _tokenize_test(test: str) -> list[_TestToken]:
+    """Split a v2 ``-test`` expression into ``(kind, text)`` tokens."""
+    tokens: list[_TestToken] = []
+    position = 0
+    while position < len(test):
+        match = _TEST_TOKEN_RE.match(test, position)
+        if match is None:
+            raise InvalidXMLStructureError(
+                f"Cannot read test {test!r}: unexpected character {test[position]!r}."
+            )
+        position = match.end()
+        kind = match.lastgroup or "name"
+        text = match.group()
+        if kind == "space":
+            continue
+        if kind == "dotted":
+            word = text.strip(".").lower()
+            tokens.append((word, text) if word in ("and", "or", "not") else ("value", text))
+            continue
+        tokens.append((kind if kind != "string" and kind != "number" else "value", text))
+    return tokens
+
+
+def _human_test(test: str) -> str:
+    """Render a test as the manual spells it: ``@ref`` dropped, tokens spaced.
+
+    A format-version 1 file's ``case`` "test" is free text rather than an
+    expression, so text that does not tokenize keeps its own spelling with the
+    ``@ref`` words dropped.
+    """
+    try:
+        tokens = _tokenize_test(test)
+    except InvalidXMLStructureError:
+        return " ".join(word for word in test.split() if word != "@ref")
+    parts: list[str] = []
+    for kind, text in tokens:
+        if kind == "ref":
+            continue
+        if kind == "rparen" and parts:
+            parts[-1] += text
+        elif parts and parts[-1].endswith("("):
+            parts[-1] += text
+        else:
+            parts.append(text)
+    return " ".join(parts)
+
+
+class _TestTranslator:
+    """Translate one v2 ``-test`` expression into a python predicate over ``self``.
+
+    The grammar is the one ``--strict`` enforces (``validateTestGrammar_`` in
+    dev-tools/helpdoc.d/validate.tcl)::
+
+        test       := andExpr { (".or." | "||") andExpr }
+        andExpr    := notExpr { (".and." | "&&") notExpr }
+        notExpr    := [".not."] primary
+        primary    := "(" test ")" | comparison
+        comparison := operand [ <op> operand ]
+        operand    := "@ref" <name> | <name> | <number> | <string> | .TRUE. | .FALSE.
+        <op>       := is | == | = | /= | != | < | <= | > | >=
+
+    Only an ``@ref`` operand names an input variable: a bare name is a literal
+    the format leaves unresolved, so a test that turns on one cannot be
+    evaluated against the model and is refused rather than guessed at.
+    """
+
+    def __init__(self, test: str, own_namelist: str, homes: dict[str, list[str]]) -> None:
+        self.test = test
+        self.own_namelist = own_namelist
+        self.homes = homes
+        self.tokens = _tokenize_test(test)
+        self.index = 0
+
+    def translate(self) -> str:
+        """Return the python expression this test stands for."""
+        expression = self._parse_or()
+        if self.index < len(self.tokens):
+            raise InvalidXMLStructureError(
+                f"Cannot translate test {self.test!r}: unexpected {self.tokens[self.index][1]!r}."
+            )
+        return expression
+
+    def _peek(self) -> str:
+        return self.tokens[self.index][0] if self.index < len(self.tokens) else ""
+
+    def _text(self) -> str:
+        return self.tokens[self.index][1] if self.index < len(self.tokens) else ""
+
+    def _parse_or(self) -> str:
+        operands = [self._parse_and()]
+        while self._peek() == "or":
+            self.index += 1
+            operands.append(self._parse_and())
+        return _join_with(" or ", operands)
+
+    def _parse_and(self) -> str:
+        operands = [self._parse_not()]
+        while self._peek() == "and":
+            self.index += 1
+            operands.append(self._parse_not())
+        return _join_with(" and ", operands)
+
+    def _parse_not(self) -> str:
+        negations = 0
+        while self._peek() == "not":
+            self.index += 1
+            negations += 1
+        expression = self._parse_primary()
+        for _ in range(negations):
+            expression = f"not ({expression})"
+        return expression
+
+    def _parse_primary(self) -> str:
+        if self._peek() == "lparen":
+            self.index += 1
+            inner = self._parse_or()
+            if self._peek() != "rparen":
+                raise InvalidXMLStructureError(
+                    f"Cannot translate test {self.test!r}: unbalanced parenthesis."
+                )
+            self.index += 1
+            return f"({inner})"
+        return self._parse_comparison()
+
+    def _parse_comparison(self) -> str:
+        left, left_is_ref = self._parse_operand()
+        if self._peek() == "cmp":
+            operator = self._text()
+            self.index += 1
+            right, right_is_ref = self._parse_operand()
+            return self._render_comparison(left, left_is_ref, operator, right, right_is_ref)
+        if self._peek() == "name" and self._text().lower() == "is":
+            self.index += 1
+            right, _ = self._parse_operand()
+            return self._render_is(left, left_is_ref, right)
+        if not left_is_ref:
+            raise InvalidXMLStructureError(
+                f"Cannot translate test {self.test!r}: {left} is a bare literal, not a "
+                "reference to an input variable. Write `@ref <name>` to name one."
+            )
+        return f"bool({left})"
+
+    def _parse_operand(self) -> tuple[str, bool]:
+        """Return ``(python_expression, names_an_input_variable)`` for one operand."""
+        kind = self._peek()
+        if kind == "ref":
+            self.index += 1
+            if self._peek() != "name":
+                raise InvalidXMLStructureError(
+                    f"Cannot translate test {self.test!r}: expected a name after `@ref`."
+                )
+            name = self._text()
+            self.index += 1
+            if "%" in name or "(" in name:
+                raise InvalidXMLStructureError(
+                    f"Cannot translate test {self.test!r}: `@ref {name}` names a component "
+                    "or an element of an input variable, which the model has no field for."
+                )
+            return _resolve_ref(name, self.own_namelist, self.homes), True
+        if kind == "name":
+            text = self._text()
+            self.index += 1
+            return _py_repr_of_literal(text), False
+        if kind == "value":
+            text = self._text()
+            self.index += 1
+            return _translate_value(text), False
+        raise InvalidXMLStructureError(
+            f"Cannot translate test {self.test!r}: expected a value or `@ref <name>`, "
+            f"got {self._text()!r}."
+        )
+
+    def _render_comparison(
+        self, left: str, left_is_ref: bool, operator: str, right: str, right_is_ref: bool
+    ) -> str:
+        if not left_is_ref and not right_is_ref:
+            raise InvalidXMLStructureError(
+                f"Cannot translate test {self.test!r}: {left} {operator} {right} compares "
+                "two literals. Write `@ref <name>` to name an input variable."
+            )
+        python_operator = {"=": "==", "/=": "!="}.get(operator, operator)
+        compares_logical = "True" in (left, right) or "False" in (left, right)
+        if python_operator in ("==", "!=") and compares_logical:
+            connector = "is" if python_operator == "==" else "is not"
+            return f"{left} {connector} {right}"
+        if python_operator in _ORDERING_OPS:
+            # An unset field compares as "condition does not hold" rather than
+            # raising: None supports no ordering comparison.
+            sides = ((left, left_is_ref), (right, right_is_ref))
+            guards = [f"{side} is not None" for side, is_ref in sides if is_ref]
+            return " and ".join([*guards, f"{left} {python_operator} {right}"])
+        return f"{left} {python_operator} {right}"
+
+    def _render_is(self, left: str, left_is_ref: bool, right: str) -> str:
+        if not left_is_ref:
+            raise InvalidXMLStructureError(
+                f"Cannot translate test {self.test!r}: `{left} is ...` tests something that "
+                "is not an input variable. Write `@ref <name>` to name one."
+            )
+        if right == '"set"':
+            return f"{left} is not None"
+        if right in ("True", "False"):
+            return f"{left} is {right}"
+        return f"{left} == {right}"
+
+
+def _py_repr_of_literal(text: str) -> str:
+    """Render a bare-name token as the string literal the v2 grammar says it is."""
+    return '"' + text + '"'
+
+
+def _translate_value(value: str) -> str:
+    """Render a v2 test's quoted, numeric or logical literal as python."""
     text = value.strip()
     lowered = text.lower()
     if lowered == ".true.":
-        return "True", True
+        return "True"
     if lowered == ".false.":
-        return "False", True
-    if text.startswith("'") and text.endswith("'") and len(text) >= 2:
-        return '"' + text[1:-1] + '"', False
-    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
-        return text, False
-    try:
-        int(text)
-        return text, False
-    except ValueError:
-        pass
-    try:
-        float(text)
-        return text, False
-    except ValueError as exc:
-        raise InvalidXMLStructureError(
-            f"Cannot translate case-test value {value!r}: not a boolean, quoted string, or number."
-        ) from exc
+        return "False"
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return '"' + text[1:-1] + '"'
+    return text
 
 
-def _render_comparison(lhs: str, op: str, value: str, value_is_bool: bool) -> str:
-    """Render one ``lhs op value`` comparison, using ``is``/``is not`` for booleans."""
-    normalized_op = {"=": "==", "/=": "!="}.get(op, op)
-    if value_is_bool and normalized_op in ("==", "!="):
-        connector = "is" if normalized_op == "==" else "is not"
-        return f"{lhs} {connector} {value}"
-    return f"{lhs} {normalized_op} {value}"
+def _join_with(joiner: str, operands: list[str]) -> str:
+    """Join boolean operands, parenthesizing each only when there is more than one."""
+    if len(operands) == 1:
+        return operands[0]
+    return joiner.join(_parenthesized(operand) for operand in operands)
 
 
-def _translate_clause(clause: str, own_namelist: str, homes: dict[str, list[str]]) -> str:
-    """Translate one atomic ``@ref name op value`` clause into a python expression."""
-    match = _CLAUSE_RE.match(clause)
-    if match is None:
-        raise InvalidXMLStructureError(
-            f"Cannot translate case-test clause {clause!r}: expected `@ref name op value`."
-        )
-    lhs = _resolve_ref(match.group("name"), own_namelist, homes)
-    value, value_is_bool = _translate_value(match.group("value"))
-    return _render_comparison(lhs, match.group("op"), value, value_is_bool)
+def _parenthesized(expression: str) -> str:
+    """Return ``expression`` wrapped in parentheses unless it already is one group."""
+    if not expression.startswith("(") or not expression.endswith(")"):
+        return f"({expression})"
+    depth = 0
+    for position, character in enumerate(expression):
+        depth += (character == "(") - (character == ")")
+        if depth == 0 and position < len(expression) - 1:
+            return f"({expression})"
+    return expression
 
 
 def _translate_test(test: str, own_namelist: str, homes: dict[str, list[str]]) -> str:
-    """Translate a v2 ``<case test="...">`` expression into a python boolean expression.
-
-    Supports ``@ref name op value`` clauses (``op`` one of ``== = /= != < <= >
-    >=``) joined by ``.and.``/``.or.``. A test mixing both connectives is
-    refused rather than guessed at: the v2 grammar carries no grouping
-    parentheses to disambiguate precedence.
-    """
-    parts = _CONNECTIVE_RE.split(test)
-    clauses = parts[0::2]
-    connectives = {c.lower() for c in parts[1::2]}
-    rendered = [_translate_clause(c, own_namelist, homes) for c in clauses]
-    if len(rendered) == 1:
-        return rendered[0]
-    if len(connectives) > 1:
-        raise InvalidXMLStructureError(
-            f"Cannot translate case-test {test!r}: mixes `.and.` and `.or.` "
-            "with no grouping to disambiguate precedence."
-        )
-    joiner = " and " if connectives == {"and"} else " or "
-    return joiner.join(f"({r})" for r in rendered)
-
-
-def _join_or(exprs: list[str]) -> str:
-    """Join expressions with ``or``, parenthesizing each only when there's more than one."""
-    return exprs[0] if len(exprs) == 1 else " or ".join(f"({e})" for e in exprs)
+    """Translate a v2 ``-test`` expression into a python boolean expression."""
+    return _TestTranslator(test, own_namelist, homes).translate()
 
 
 def _derived_case_condition(
@@ -1985,7 +2271,7 @@ def _derived_case_condition(
     """
     test = case.attrib.get("test")
     if test is not None:
-        return _translate_test(test, namelist_name, homes), _strip_ref_prefix(test)
+        return _translate_test(test, namelist_name, homes), _human_test(test)
 
     sibling_tests = [c.attrib["test"] for c in cases if c is not case and "test" in c.attrib]
     if not sibling_tests:
@@ -1993,8 +2279,9 @@ def _derived_case_condition(
             f"`{field_name}` has a derived fallback <case> with no sibling test to negate."
         )
     sibling_exprs = [_translate_test(t, namelist_name, homes) for t in sibling_tests]
-    condition = f"not ({_join_or(sibling_exprs)})"
-    human = "none of (" + " or ".join(_strip_ref_prefix(t) for t in sibling_tests) + ") hold"
+    joined = _join_with(" or ", sibling_exprs)
+    condition = f"not ({joined})"
+    human = "none of (" + " or ".join(_human_test(t) for t in sibling_tests) + ") hold"
     return condition, human
 
 
@@ -2023,7 +2310,7 @@ def _collect_conditional_requirements(root: Element) -> list[_RequiredWhenSpec]:
                 _derived_case_condition(case, cases, field_name, namelist_name, homes)
                 for case in derived_cases
             ]
-            condition = _join_or([c for c, _ in resolved])
+            condition = _join_with(" or ", [c for c, _ in resolved])
             human_test = " or ".join(h for _, h in resolved)
             specs.append((namelist_field, field_name, condition, human_test))
     return specs
@@ -2033,72 +2320,33 @@ def _render_required_when_validator(spec: _RequiredWhenSpec, class_name: str) ->
     """Render one root-level ``@model_validator(mode="after")`` enforcing a spec."""
     namelist_field, field_name, condition, human_test = spec
     method_name = f"check_{field_name}_required"
-    message = f"{field_name} is required when {human_test}."
+    message = _terminated(f"{field_name} is required when {human_test}")
     return [
         "",
         INDENT + '@model_validator(mode="after")',
         INDENT + f'def {method_name}(self) -> "{class_name}":',
-        INDENT + INDENT + '"""' + f"Require `{field_name}` to be set when {human_test}." + '"""',
-        INDENT + INDENT + f"if ({condition}) and self.{namelist_field}.{field_name} is None:",
+        INDENT
+        + INDENT
+        + '"""'
+        + _terminated(f"Require `{field_name}` to be set when {human_test}")
+        + '"""',
+        INDENT + INDENT + f"if self.{namelist_field}.{field_name} is not None:",
+        INDENT + INDENT + INDENT + "return self",
+        *_render_condition(condition),
         INDENT + INDENT + INDENT + f'raise ValueError("{message}")',
         INDENT + INDENT + "return self",
     ]
 
 
-# One entry per field whose ``kind="ref"`` default should be filled, post
-# construction, from another field's value: (namelist_field, field_name,
-# ref_namelist_field, ref_name).
-_RefDefaultSpec = tuple[str, str, str, str]
-
-
-def _collect_ref_defaults(root: Element) -> list[_RefDefaultSpec]:
-    """Find every var/dimension whose default is ``kind="ref"`` with a resolvable target.
-
-    A ``<default kind="ref">`` with an empty ``<ref>`` (seen in the wild, e.g.
-    ld1.x's ``lsdts``) has nothing to resolve and is skipped — it stays a
-    stashed ``default_ref: ""`` with no fill behaviour. Likewise, a ``<ref>``
-    naming something outside any namelist (e.g. bands.x's ``npk``, a
-    hand-coded card field the XML never declares as a ``<var>``) cannot be
-    resolved either; it is skipped rather than treated as a build failure —
-    the field simply keeps today's behaviour (stashed, unfilled).
-    """
-    homes = _build_var_home_map(root)
-    specs: list[_RefDefaultSpec] = []
-    for namelist in root.findall("namelist"):
-        namelist_name = namelist.attrib["name"]
-        for element in (*namelist.findall(".//var"), *namelist.findall(".//dimension")):
-            default = element.find("default")
-            if default is None or default.attrib.get("kind") != "ref":
-                continue
-            ref_element = default.find("ref")
-            ref_name = (ref_element.text or "").strip() if ref_element is not None else ""
-            if not ref_name:
-                continue
-            try:
-                ref_namelist = _resolve_ref_namelist(ref_name, namelist_name, homes)
-            except InvalidXMLStructureError:
-                continue
-            specs.append(
-                (namelist_name.lower(), element.attrib["name"], ref_namelist.lower(), ref_name)
-            )
-    return specs
-
-
-def _render_ref_fill_validator(spec: _RefDefaultSpec, class_name: str) -> list[str]:
-    """Render one root-level ``@model_validator`` filling a field from its ``kind="ref"`` target."""
-    namelist_field, field_name, ref_namelist_field, ref_name = spec
-    method_name = f"fill_{field_name}_default"
+def _render_condition(condition: str) -> list[str]:
+    """Render ``if <condition>:`` at method-body indent, wrapped when too long."""
+    one_line = INDENT + INDENT + f"if {condition}:"
+    if len(one_line) <= _MAX_LINE_LEN:
+        return [one_line]
     return [
-        "",
-        INDENT + '@model_validator(mode="after")',
-        INDENT + f'def {method_name}(self) -> "{class_name}":',
-        INDENT + INDENT + '"""' + f"Fill `{field_name}` from `{ref_name}` when unset." + '"""',
-        INDENT + INDENT + f"if self.{namelist_field}.{field_name} is None:",
-        INDENT
-        + INDENT
-        + INDENT
-        + f"self.{namelist_field}.{field_name} = self.{ref_namelist_field}.{ref_name}",
-        INDENT + INDENT + "return self",
+        INDENT + INDENT + "if (",
+        INDENT + INDENT + INDENT + condition,
+        INDENT + INDENT + "):",
     ]
 
 
@@ -2453,7 +2701,6 @@ def _generate_model_string(
     version: str,
     needs_quantity: bool = False,
     required_when_specs: list[_RequiredWhenSpec] | None = None,
-    ref_default_specs: list[_RefDefaultSpec] | None = None,
 ) -> str:
     """Render the whole file: docstring, imports, namelist subclasses, input model."""
     executable_str = executable.upper().replace(".X", "")
@@ -2469,8 +2716,6 @@ def _generate_model_string(
     ]
 
     fields = list(fields)
-    for spec in ref_default_specs or []:
-        fields.append("\n".join(_render_ref_fill_validator(spec, class_name)))
     for spec in required_when_specs or []:
         fields.append("\n".join(_render_required_when_validator(spec, class_name)))
 

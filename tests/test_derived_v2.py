@@ -10,6 +10,7 @@ default (conditionally required, enforced by a generated
 """
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -25,9 +26,10 @@ from pydantic_espresso.xml2pydantic import (
     InvalidXMLStructureError,
     _augment_description,
     _collect_conditional_requirements,
-    _collect_ref_defaults,
     _default_is_bare_derived,
     _get_default,
+    _human_test,
+    _ref_default_target,
     _translate_test,
     _var_is_required,
     convert_xml_file_to_model,
@@ -65,6 +67,24 @@ def pw_v2_module(tmp_path_factory: pytest.TempPathFactory) -> ModuleType:
     source, executable = convert_xml_file_to_model(DATA_DIR / "input_pw_v2.xml")
     assert executable == "pw"
     return _load_generated_module(source, "pw_v2_generated", tmp_path_factory.mktemp("pw_v2"))
+
+
+@pytest.fixture(scope="module")
+def kcw_v2_module(tmp_path_factory: pytest.TempPathFactory) -> ModuleType:
+    """Import the model generated from the fresh v2 kcw.def XML."""
+    source, executable = convert_xml_file_to_model(DATA_DIR / "input_kcw_v2.xml")
+    assert executable == "kcw"
+    return _load_generated_module(source, "kcw_v2_generated", tmp_path_factory.mktemp("kcw_v2"))
+
+
+@pytest.fixture(scope="module")
+def pw2wannier90_v2_module(tmp_path_factory: pytest.TempPathFactory) -> ModuleType:
+    """Import the model generated from the fresh v2 pw2wannier90.def XML."""
+    source, executable = convert_xml_file_to_model(DATA_DIR / "input_pw2wannier90_v2.xml")
+    assert executable == "pw2wannier90"
+    return _load_generated_module(
+        source, "pw2wannier90_v2_generated", tmp_path_factory.mktemp("p2w_v2")
+    )
 
 
 @pytest.fixture(scope="module")
@@ -153,11 +173,15 @@ def test_ibrav_class_fields_required(pw_v2_module: ModuleType) -> None:
         assert field.is_required(), f"{field_name} should be required"
 
 
-def test_file_pseudopw_required_and_typed_correctly(ld1_v2_module: ModuleType) -> None:
-    """``file_pseudopw`` (bare derived) is required and typed ``str``, never ``"(required)"``."""
+def test_file_pseudopw_optional_and_typed_correctly(ld1_v2_module: ModuleType) -> None:
+    """``file_pseudopw`` is optional and typed ``str``, never defaulted to ``"(required)"``.
+
+    ld1.x reads a blank name as "generate and test the pseudopotential, do
+    not write it out", so the entry carries no requiredness marker at all.
+    """
     field = ld1_v2_module.InputpNamelist.model_fields["file_pseudopw"]
-    assert field.is_required()
-    assert field.annotation is str
+    assert not field.is_required()
+    assert field.annotation == (str | None)
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +352,9 @@ def test_translate_test_and_conjunction() -> None:
     """``.and.``-joined clauses become a python ``and`` expression (LD1's rcloc test)."""
     homes = {"lloc": ["INPUTP"], "iswitch": ["INPUT"]}
     result = _translate_test("@ref lloc < 0 .and. @ref iswitch == 3", "INPUTP", homes)
-    assert result == "(self.inputp.lloc < 0) and (self.input.iswitch == 3)"
+    assert result == (
+        "(self.inputp.lloc is not None and self.inputp.lloc < 0) and (self.input.iswitch == 3)"
+    )
 
 
 def test_translate_test_or_disjunction() -> None:
@@ -340,11 +366,89 @@ def test_translate_test_or_disjunction() -> None:
     assert result == '(self.ions.ion_dynamics == "damp") or (self.ions.ion_dynamics == "verlet")'
 
 
-def test_translate_test_mixed_and_or_raises() -> None:
-    """Mixing ``.and.``/``.or.`` in one test raises rather than guessing precedence."""
+def test_translate_test_mixed_and_or_binds_and_tighter() -> None:
+    """``.and.`` binds tighter than ``.or.``, as the format's own parser has it."""
     homes = {"a": ["NL"], "b": ["NL"], "c": ["NL"]}
-    with pytest.raises(InvalidXMLStructureError):
-        _translate_test("@ref a == 1 .and. @ref b == 2 .or. @ref c == 3", "NL", homes)
+    result = _translate_test("@ref a == 1 .and. @ref b == 2 .or. @ref c == 3", "NL", homes)
+    assert result == "((self.nl.a == 1) and (self.nl.b == 2)) or (self.nl.c == 3)"
+
+
+def test_translate_test_parentheses_override_precedence() -> None:
+    """Parentheses group as written (LD1's ``(@ref lpaw .and. ...) .or. ...`` shape)."""
+    homes = {"a": ["NL"], "b": ["NL"], "c": ["NL"]}
+    result = _translate_test("(@ref a == 1 .or. @ref b == 2) .and. @ref c == 3", "NL", homes)
+    assert result == "((self.nl.a == 1) or (self.nl.b == 2)) and (self.nl.c == 3)"
+
+
+def test_translate_test_not_negates_its_primary() -> None:
+    """``.not.`` negates the operand that follows it, spaced or not."""
+    homes = {"vdw": ["INPUT"], "iswitch": ["INPUT"]}
+    result = _translate_test("@ref iswitch==1 .and. .not.@ref vdw", "INPUT", homes)
+    assert result == "(self.input.iswitch == 1) and (not (bool(self.input.vdw)))"
+
+
+def test_translate_test_c_style_connectives() -> None:
+    """``||`` and ``&&`` are the same connectives as ``.or.`` and ``.and.``."""
+    homes = {"calculation": ["CONTROL"]}
+    result = _translate_test(
+        "@ref calculation=='scf' || @ref calculation=='nscf'", "CONTROL", homes
+    )
+    assert result == '(self.control.calculation == "scf") or (self.control.calculation == "nscf")'
+
+
+def test_translate_test_is_set() -> None:
+    """``@ref x is set`` asks whether the field carries a value."""
+    homes = {"nat_todo": ["INPUTPH"]}
+    assert _translate_test("@ref nat_todo is set", "INPUTPH", homes) == (
+        "self.inputph.nat_todo is not None"
+    )
+
+
+def test_translate_test_is_logical() -> None:
+    """``@ref x is .TRUE.`` is an identity test on the logical value."""
+    homes = {"kcw_at_ks": ["CONTROL"]}
+    assert _translate_test("@ref kcw_at_ks is .TRUE.", "CONTROL", homes) == (
+        "self.control.kcw_at_ks is True"
+    )
+
+
+def test_translate_test_bare_ref_is_its_own_condition() -> None:
+    """A lone ``@ref`` operand is a logical variable used as the condition (PH's lraman)."""
+    homes = {"lraman": ["INPUTPH"], "elop": ["INPUTPH"]}
+    result = _translate_test("@ref lraman .or. @ref elop", "INPUTPH", homes)
+    assert result == "(bool(self.inputph.lraman)) or (bool(self.inputph.elop))"
+
+
+def test_translate_test_ordering_comparison_guards_unset_field() -> None:
+    """An ordering comparison guards against an unset field rather than raising TypeError."""
+    homes = {"lloc": ["INPUTP"]}
+    assert _translate_test("@ref lloc < 0", "INPUTP", homes) == (
+        "self.inputp.lloc is not None and self.inputp.lloc < 0"
+    )
+
+
+def test_translate_test_bare_name_refused() -> None:
+    """A name written without ``@ref`` is a literal the format never resolves, so it is refused."""
+    homes = {"rel": ["INPUT"]}
+    with pytest.raises(InvalidXMLStructureError, match=r"bare literal|two literals"):
+        _translate_test("rel = 2", "INPUT", homes)
+
+
+def test_translate_test_component_ref_refused() -> None:
+    """``@ref drho_star%open`` names a component the model has no field for."""
+    homes = {"drho_star": ["INPUTPH"]}
+    with pytest.raises(InvalidXMLStructureError, match="component"):
+        _translate_test("@ref drho_star%open", "INPUTPH", homes)
+
+
+def test_human_test_drops_ref_and_spaces_tokens() -> None:
+    """The human rendering drops ``@ref`` even when it is not space-separated."""
+    assert _human_test("@ref iswitch==1 .and. .not.@ref vdw") == "iswitch == 1 .and. .not. vdw"
+
+
+def test_human_test_keeps_free_text_of_a_v1_case() -> None:
+    """A format-version 1 case "test" is free text, kept as written with ``@ref`` dropped."""
+    assert _human_test("variable-cell @ref calculation") == "variable-cell calculation"
 
 
 def test_translate_test_unresolvable_ref_raises() -> None:
@@ -361,70 +465,49 @@ def test_translate_test_ambiguous_ref_raises() -> None:
 
 
 # ---------------------------------------------------------------------------
-# E. kind="ref" fill-validators (item 4).
+# E. kind="ref" defaults document their target; they do not supply a value.
 # ---------------------------------------------------------------------------
 
-_PW_WFCDIR_XML = (
-    '<input program="pw.x">'
-    '<namelist name="CONTROL">'
-    '<var name="outdir" type="CHARACTER"><default>&apos;./&apos;</default></var>'
-    '<var name="wfcdir" type="CHARACTER">'
-    '<default kind="ref"><ref>outdir</ref></default>'
-    "</var>"
-    "</namelist>"
-    "</input>"
-)
+
+def test_ref_default_target_read_from_element_text() -> None:
+    """A ``kind="ref"`` target is written as the element's own text."""
+    elem = fromstring('<default kind="ref"> outdir </default>')
+    assert _ref_default_target(elem) == "outdir"
 
 
-def test_collect_ref_defaults_wfcdir() -> None:
-    """``wfcdir``'s ``kind="ref"`` default resolves to a same-namelist fill spec."""
-    root = fromstring(_PW_WFCDIR_XML)
-    specs = _collect_ref_defaults(root)
-    assert specs == [("control", "wfcdir", "control", "outdir")]
+def test_ref_default_target_read_from_ref_child() -> None:
+    """A ``<ref>`` child is read too: a ``<case>`` value spells the same thing that way."""
+    elem = fromstring('<default kind="ref"><ref>outdir</ref></default>')
+    assert _ref_default_target(elem) == "outdir"
 
 
-def test_collect_ref_defaults_skips_unresolvable_ref() -> None:
-    """A ``<ref>`` to a name no namelist declares (a card-only field) is skipped, not fatal."""
+def test_ref_default_stashed_and_documented() -> None:
+    """``wfcdir``'s target reaches both the schema payload and the description."""
     xml = (
-        '<input program="bands.x">'
-        '<namelist name="BANDS">'
-        '<var name="degauss" type="REAL">'
-        '<default kind="ref"><ref>npk</ref></default>'
+        '<input program="pw.x">'
+        '<namelist name="CONTROL">'
+        '<var name="outdir" type="CHARACTER"><default>&apos;./&apos;</default></var>'
+        '<var name="wfcdir" type="CHARACTER">'
+        '<default kind="ref"> outdir </default>'
+        "<info>Where to store per-processor files.</info>"
         "</var>"
         "</namelist>"
         "</input>"
     )
-    assert _collect_ref_defaults(fromstring(xml)) == []
+    source = convert_xml_tree_to_model(fromstring(xml))
+    assert '"default_ref": "outdir"' in source
+    assert "Default: see `outdir`." in source
 
 
-def test_collect_ref_defaults_skips_empty_ref() -> None:
-    """A ``<ref>`` with no name (seen in the wild) has nothing to resolve."""
-    xml = (
-        '<input program="ld1.x">'
-        '<namelist name="TEST">'
-        '<var name="lsdts" type="INTEGER">'
-        '<default kind="ref"><ref></ref></default>'
-        "</var>"
-        "</namelist>"
-        "</input>"
-    )
-    assert _collect_ref_defaults(fromstring(xml)) == []
+def test_ref_default_leaves_the_field_unset(pw_v2_module: ModuleType) -> None:
+    """``wfcdir`` keeps no python default: QE, not the model, decides the fallback.
 
-
-def test_wfcdir_fills_from_outdir(pw_v2_module: ModuleType) -> None:
-    """End to end: an unset ``wfcdir`` is filled from ``outdir`` after construction."""
+    Filling it here would write an ``wfcdir`` line into every generated input
+    file, including runs that never asked for one.
+    """
     inp = _build_minimal_pw_input(pw_v2_module, control_overrides={"outdir": "/scratch/run1"})
-    # outdir/wfcdir are typed as Path (see xml2pydantic._get_var_type).
-    assert str(inp.control.wfcdir) == "/scratch/run1"
-    assert inp.control.wfcdir == inp.control.outdir
-
-
-def test_wfcdir_explicit_value_not_overwritten(pw_v2_module: ModuleType) -> None:
-    """Negative control: an explicitly-set ``wfcdir`` is left alone, not overwritten."""
-    inp = _build_minimal_pw_input(
-        pw_v2_module, control_overrides={"outdir": "/scratch/run1", "wfcdir": "/scratch/wfc"}
-    )
-    assert str(inp.control.wfcdir) == "/scratch/wfc"
+    assert inp.control.wfcdir is None
+    assert "wfcdir" not in str(inp)
 
 
 # ---------------------------------------------------------------------------
@@ -438,7 +521,7 @@ def test_augment_description_computed_default() -> None:
         '<var name="nbnd" type="INTEGER"><default kind="computed"> internal </default></var>'
     )
     result = _augment_description("Number of bands.", element)
-    assert result == "Number of bands.\nComputed internally by QE."
+    assert result == "Number of bands.\nDefault: (internal)."
 
 
 def test_augment_description_expr_default() -> None:
@@ -447,7 +530,7 @@ def test_augment_description_expr_default() -> None:
         '<var name="ecutrho" type="REAL"><default kind="expr">4 * ecutwfc</default></var>'
     )
     result = _augment_description("Charge density cutoff.", element)
-    assert "Computed as `4 * ecutwfc`." in result
+    assert "Default: `4 * ecutwfc`." in result
 
 
 def test_augment_description_no_default_unaffected() -> None:
@@ -515,3 +598,165 @@ def test_convert_xml_tree_to_model_signature_accepts_no_specs() -> None:
     source = convert_xml_tree_to_model(fromstring(xml))
     # The executable prefix is uppercased verbatim (PWInput, PHInput, LD1Input, ...).
     assert "class FOOInput(EspressoInput):" in source
+
+
+# ---------------------------------------------------------------------------
+# H. Per-file requiredness, pinned against the six converted .def files.
+# ---------------------------------------------------------------------------
+
+# The requiredness every converted file states, as the shipped manual prints
+# it: an entry with no default of its own is required outright, and one whose
+# conditional default leaves a gap is required exactly where the gap is.
+# Card entries are excluded: cards are hand-written models, not generated.
+_V2_REQUIREDNESS = {
+    "input_pw_v2.xml": (["ecutwfc", "nat", "ntyp"], ["fcp_mu", "gcscf_mu", "ibrav", "nsolv"]),
+    "input_ph_v2.xml": ([], ["ahc_nbnd", "nq1", "nq2", "nq3"]),
+    "input_ld1_v2.xml": ([], ["file_pseudo", "pseudotype", "rcloc", "rcutv"]),
+    "input_kcw_v2.xml": (["calculation", "mp1", "mp2", "mp3"], []),
+    "input_projwfc_v2.xml": ([], []),
+    "input_pw2wannier90_v2.xml": ([], []),
+}
+
+
+@pytest.mark.parametrize(("fixture", "expected"), sorted(_V2_REQUIREDNESS.items()))
+def test_required_field_sets_per_file(
+    fixture: str, expected: tuple[list[str], list[str]], tmp_path: Path
+) -> None:
+    """Each converted file's required and conditionally-required entries are the stated ones."""
+    expected_required, expected_conditional = expected
+    source, executable = convert_xml_file_to_model(DATA_DIR / fixture)
+    module = _load_generated_module(source, f"{executable}_req_check", tmp_path)
+    model = getattr(module, f"{executable.upper()}Input")
+
+    required = []
+    for namelist_field in model.model_fields.values():
+        inner = getattr(namelist_field.annotation, "model_fields", None)
+        if inner is None:
+            continue  # a card, whose model is hand-written
+        required += [name for name, info in inner.items() if info.is_required()]
+    assert sorted(required) == expected_required
+
+    conditional = re.findall(r"def check_(\w+)_required\(", source)
+    assert sorted(conditional) == expected_conditional
+
+
+def test_conditional_validators_do_not_double_as_plain_required(tmp_path: Path) -> None:
+    """Negative control: a conditionally-required entry is never pydantic-required as well.
+
+    Were it both, an input that does not meet the condition would be refused
+    for a field QE never asks for.
+    """
+    source, _ = convert_xml_file_to_model(DATA_DIR / "input_pw_v2.xml")
+    module = _load_generated_module(source, "pw_cond_check", tmp_path)
+    assert not module.SystemNamelist.model_fields["ibrav"].is_required()
+    assert not module.FcpNamelist.model_fields["fcp_mu"].is_required()
+
+
+def test_pseudotype_required_only_when_iswitch_is_three(ld1_v2_module: ModuleType) -> None:
+    """LD1's ``pseudotype`` is demanded under ``iswitch=3`` and left alone otherwise."""
+    with pytest.raises(Exception, match="pseudotype is required"):
+        ld1_v2_module.LD1Input(input={"iswitch": 3, "atom": "Si"})
+    accepted = ld1_v2_module.LD1Input(input={"iswitch": 1, "atom": "Si"})
+    assert accepted.inputp.pseudotype is None
+
+
+def test_rcloc_reproduces_the_manuals_own_example(ld1_v2_module: ModuleType) -> None:
+    """``rcloc`` is demanded when ``lloc < 0`` (its default) and ``iswitch == 3``, not otherwise."""
+    with pytest.raises(Exception, match="rcloc is required"):
+        ld1_v2_module.LD1Input(input={"iswitch": 3, "atom": "Si"}, inputp={"pseudotype": 1})
+    accepted = ld1_v2_module.LD1Input(
+        input={"iswitch": 3, "atom": "Si"}, inputp={"pseudotype": 1, "lloc": 0}
+    )
+    assert accepted.inputp.rcloc is None
+
+
+# ---------------------------------------------------------------------------
+# I. A shared <vargroup> default that is a requiredness marker.
+# ---------------------------------------------------------------------------
+
+
+def test_vargroup_shared_derived_default_makes_every_member_required(
+    kcw_v2_module: ModuleType,
+) -> None:
+    """Members sharing one derived default are each required (kcw's ``mp1``/``mp2``/``mp3``).
+
+    Negative control: before the fix the shared marker was broadcast as the
+    literal text ``(required)`` and conversion died parsing it as an int.
+    """
+    for name in ("mp1", "mp2", "mp3"):
+        assert kcw_v2_module.ControlNamelist.model_fields[name].is_required()
+
+
+# ---------------------------------------------------------------------------
+# J. A -label branch is an enumeration of syntax variants, not a condition.
+# ---------------------------------------------------------------------------
+
+_LABELLED_CHOOSE_XML = (
+    '<input program="foo.x" format_version="2">'
+    '<namelist name="BAR">'
+    '<var name="always" type="INTEGER"><default>1</default></var>'
+    "<choose>"
+    '<when label="DFT+U"><var name="u_value" type="REAL"><info>U.</info></var></when>'
+    '<elsewhen label="DFT+U+V"><var name="v_value" type="REAL"><info>V.</info></var></elsewhen>'
+    "</choose>"
+    "</namelist>"
+    "</input>"
+)
+
+
+def test_labelled_branch_entries_are_optional(tmp_path: Path) -> None:
+    """Every entry under a ``-label`` branch is one the caller may leave out."""
+    source = convert_xml_tree_to_model(fromstring(_LABELLED_CHOOSE_XML))
+    module = _load_generated_module(source, "labelled_generated", tmp_path)
+    fields = module.BarNamelist.model_fields
+    assert not fields["u_value"].is_required()
+    assert not fields["v_value"].is_required()
+    assert module.FOOInput().bar.u_value is None
+
+
+def test_labelled_branch_is_not_a_discriminator(tmp_path: Path) -> None:
+    """A labelled ``<choose>`` builds one class, not a discriminated union of variants."""
+    source = convert_xml_tree_to_model(fromstring(_LABELLED_CHOOSE_XML))
+    assert "discriminator=" not in source
+    module = _load_generated_module(source, "labelled_not_discriminated", tmp_path)
+    both = module.FOOInput(bar={"u_value": 4.0, "v_value": 1.0})
+    assert (both.bar.u_value, both.bar.v_value) == (4.0, 1.0)
+
+
+def test_labelled_branch_heading_becomes_documentation(tmp_path: Path) -> None:
+    """The label text reaches the reader as prose; it is never evaluated."""
+    source = convert_xml_tree_to_model(fromstring(_LABELLED_CHOOSE_XML))
+    module = _load_generated_module(source, "labelled_documented", tmp_path)
+    assert 'Only used in the "DFT+U" form' in module.BarNamelist.model_fields["u_value"].description
+
+
+# ---------------------------------------------------------------------------
+# K. Open-ended dimensions.
+# ---------------------------------------------------------------------------
+
+
+def test_open_ended_dimension_is_a_list(pw2wannier90_v2_module: ModuleType) -> None:
+    """``-end *`` means as many entries as the input gives, so the field is a ``list``."""
+    field = pw2wannier90_v2_module.InputppNamelist.model_fields["atom_proj_exclude"]
+    assert field.annotation == list[int]
+    inp = pw2wannier90_v2_module.PW2WANNIER90Input(inputpp={"atom_proj_exclude": [1, 2, 3]})
+    assert inp.inputpp.atom_proj_exclude == [1, 2, 3]
+    assert (
+        pw2wannier90_v2_module.PW2WANNIER90Input(
+            inputpp={"atom_proj_exclude": []}
+        ).inputpp.atom_proj_exclude
+        == []
+    )
+
+
+# ---------------------------------------------------------------------------
+# L. The generated source obeys the project's own line budget.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fixture", sorted(_V2_REQUIREDNESS))
+def test_generated_source_lines_fit_the_line_budget(fixture: str) -> None:
+    """No generated line is wider than the formatter allows (the validators are the risk)."""
+    source, _ = convert_xml_file_to_model(DATA_DIR / fixture)
+    too_long = [line for line in source.splitlines() if len(line) > 100]
+    assert too_long == []

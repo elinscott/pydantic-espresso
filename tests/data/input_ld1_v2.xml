@@ -522,6 +522,8 @@ shells: the codes fills 2l states with jj=l-1/2,
       </choose>
    </card>
    <namelist name="INPUTP" >
+      <label> needed only if <ref>iswitch</ref>=3
+      </label>
       <var name="zval" type="REAL" >
          <default kind="computed" > internal
          </default>
@@ -539,8 +541,13 @@ which you need to explicitly provide the value of zval
 for noninteger zval (i.e. half core-hole pseudo-potentials).
          </info>
       </var>
-      <var name="pseudotype" type="INTEGER" >
-         <info>
+      <conditional test="@ref iswitch == 3" >
+         <var name="pseudotype" type="INTEGER" >
+            <default kind="conditional" derived="1" >
+               <case test="@ref iswitch == 3" derived="1" > (required)
+               </case>
+            </default>
+            <info>
 1 ... norm-conserving, single-projector PP
       <b>IMPORTANT:</b> if pseudotype=1 all calculations are done
       using the SEMILOCAL form, not the separable nonlocal form
@@ -551,15 +558,15 @@ for noninteger zval (i.e. half core-hole pseudo-potentials).
       implemented, use only if you know what you are doing
 
 3 ... ultrasoft PP or PAW
-         </info>
-         <default> 0
-         </default>
-      </var>
+            </info>
+         </var>
+      </conditional>
       <var name="file_pseudopw" type="CHARACTER" >
-         <default derived="1" > (required)
+         <default> &apos; &apos;
          </default>
          <info>
-File where the generated PP is written.
+File where the generated PP is written. Left blank, the
+pseudopotential is generated and tested but not written.
 
 * if the file name ends with &quot;upf&quot; or &quot;UPF&quot;,
 or in any case for spin-orbit PP (rel=2),
@@ -855,7 +862,7 @@ Setting this to .true. always implies <ref>lgipaw_reconstruction</ref> = .true.
    </namelist>
    <card name="PseudoPotentialGenerationCards" nameless="1" >
       <choose>
-         <when test="rel=0  OR  rel=2" >
+         <when test="rel = 2" >
             <syntax>
                <line>
                   <var name="nwfs" type="INTEGER" >
@@ -984,9 +991,14 @@ Do not use 0.d0 for unbound states!
          <default> 1
          </default>
       </var>
-      <var name="file_pseudo" type="CHARACTER" >
-         <info>
-File containing the PP. Ignored if <ref>iswitch</ref>=3.
+      <conditional test="@ref iswitch == 2 .or. @ref iswitch == 4" >
+         <var name="file_pseudo" type="CHARACTER" >
+            <default kind="conditional" derived="1" >
+               <case test="@ref iswitch == 2 .or. @ref iswitch == 4" derived="1" > (required)
+               </case>
+            </default>
+            <info>
+File containing the PP.
 
 * If the file name contains  &quot;.upf&quot; or &quot;.UPF&quot;,
 the file is assumed to be in UPF format;
@@ -999,10 +1011,9 @@ the old RRKJ format is first tried;
 <b>IMPORTANT:</b> in the latter case, all calculations are done
 using the SEMILOCAL form, not the separable nonlocal form.
 Use the UPF format if you want to test the separable form!
-         </info>
-         <default> &apos; &apos;
-         </default>
-      </var>
+            </info>
+         </var>
+      </conditional>
       <vargroup type="REAL" >
          <var name="ecutmin" >
          </var>
@@ -1053,7 +1064,7 @@ is read from the cards following the namelist.
          </default>
       </dimension>
       <dimension name="lsdts" start="1" end="nconf" type="INTEGER" >
-         <default kind="ref" > <ref>lsd</ref>
+         <default kind="ref" > lsd
          </default>
          <see> lsd
          </see>
@@ -1074,18 +1085,21 @@ with the core of the first configuration.
 The first configuration must be spin-unpolarized.
          </info>
       </var>
-      <var name="rcutv" type="REAL" >
-         <info>
+      <conditional test="@ref iswitch == 4" >
+         <var name="rcutv" type="REAL" >
+            <default kind="conditional" derived="1" >
+               <case test="@ref iswitch == 4" derived="1" > (required)
+               </case>
+            </default>
+            <info>
 Cutoff distance (CUT) for the inclusion of LDA-1/2 potential.
-Needed (mandatory) only if <ref>iswitch</ref> = 4
-         </info>
-         <default> -1.0
-         </default>
-         <dimensionality> length
-         </dimensionality>
-         <units> bohr
-         </units>
-      </var>
+            </info>
+            <dimensionality> length
+            </dimensionality>
+            <units> bohr
+            </units>
+         </var>
+      </conditional>
    </namelist>
    <card name="PseudoPotentialTestCards" nameless="1" >
       <label> IMPORTANT: this card has to be specified for each missing configts(i)

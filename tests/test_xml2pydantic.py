@@ -19,6 +19,7 @@ from pydantic_espresso.xml2pydantic import (
     _format_literal,
     _get_default,
     _get_var_type,
+    _human_test,
     _maybe_list_default,
     _parse_when_test,
     _py_literal,
@@ -30,7 +31,6 @@ from pydantic_espresso.xml2pydantic import (
     _sanitize_value_suffix,
     _split_alias_attr,
     _split_top_level,
-    _strip_ref_prefix,
     _variant_class_name,
     _wrap_logical_line,
     camel_case,
@@ -426,9 +426,9 @@ def test_sanitize_value_suffix(value: str, expected: str) -> None:
     assert _sanitize_value_suffix(value) == expected
 
 
-def test_strip_ref_prefix() -> None:
+def test_human_test_strips_ref_tokens() -> None:
     """``@ref`` tokens are removed from a conditional test expression."""
-    assert _strip_ref_prefix("@ref calculation=='scf'") == "calculation=='scf'"
+    assert _human_test("@ref calculation=='scf'") == "calculation == 'scf'"
 
 
 def test_get_var_type_known() -> None:
